@@ -16,7 +16,10 @@ Resilience features:
   - Exponential backoff on Last.fm API errors (5s → 10s → 30s → 60s → 120s)
   - Falls back to carousel mode after 60s of continuous Last.fm errors
   - BLE watchdog: auto-reconnects if connection drops mid-loop (up to 10 attempts)
-  - Clean exit for systemd restart only when BLE is truly unreachable
+  - Startup connect retries forever with capped backoff (60s) — never exits
+    while the display is merely unreachable; auto-recovers when reachable
+  - Liveness stamp (~/.idoru-led-last-success) refreshed on every successful
+    BLE push/connect so external watchdogs can detect "active but stuck"
 
 Env vars:
   LASTFM_API_KEY   - Last.fm API key
@@ -130,6 +133,22 @@ LASTFM_HEADERS = {"User-Agent": "idoru-now-playing/1.0"}
 # Clock overlay config
 CLOCK_FG = (255, 255, 255)
 CLOCK_BG = (0, 0, 0)
+
+# Liveness stamp — refreshed on every successful BLE interaction (connect or
+# full image push). The heartbeat watchdog checks its mtime; a stale stamp
+# while the service is "active" means BLE is unreachable (e.g. host bluetooth
+# daemon in a bad state — Oct 31, 2026: service flapped for hours between
+# connect-failure and systemd restart with nothing catching it).
+STAMP_PATH = Path.home() / ".idoru-led-last-success"
+
+
+def touch_stamp():
+    """Refresh the liveness stamp so external watchdogs know BLE is healthy."""
+    try:
+        STAMP_PATH.write_text(str(time.time()))
+    except Exception:
+        pass  # never let stamping kill the render loop
+
 
 # Tiny pixel font for clock (5×3 glyphs)
 GLYPHS = {
@@ -335,6 +354,7 @@ async def ble_reconnect(cm, watchdog=None):
             await enable_graffiti_mode(cm)
             if watchdog is not None:
                 watchdog['last_activity'] = time.monotonic()
+            touch_stamp()
             print("[now-playing] BLE reconnected!", file=sys.stderr)
             return True
         except Exception as e:
@@ -385,6 +405,7 @@ async def push_image_graffiti(cm, img):
             print(f"[now-playing] BLE send error at pixel {i}: {e}", file=sys.stderr)
             return False
 
+    touch_stamp()
     return True
 
 
@@ -411,6 +432,7 @@ async def ble_flush_loop(cm, flush_lock, watchdog):
                 await cm.connect()
                 await enable_graffiti_mode(cm)
                 watchdog['last_activity'] = time.monotonic()
+                touch_stamp()
                 print(f"[now-playing] Periodic BLE flush — reconnected ✅", file=sys.stderr)
             except Exception as e:
                 print(f"[now-playing] Flush reconnect failed: {e}", file=sys.stderr)
@@ -421,6 +443,7 @@ async def ble_flush_loop(cm, flush_lock, watchdog):
                         await cm.connect()
                         await enable_graffiti_mode(cm)
                         watchdog['last_activity'] = time.monotonic()
+                        touch_stamp()
                         print(f"[now-playing] Flush reconnect retry {retry+1}/3 succeeded ✅", file=sys.stderr)
                         break
                     except Exception as e2:
@@ -448,17 +471,23 @@ async def main_async():
     cm = ConnectionManager()
     cm.address = DEVICE_ADDR
 
-    for attempt in range(5):
+    connect_attempt = 0
+    while True:
+        connect_attempt += 1
         try:
             await cm.connect()
+            touch_stamp()
             break
         except Exception as e:
-            print(f"[now-playing] Connection attempt {attempt+1}/5 failed: {e}", file=sys.stderr)
-            if attempt < 4:
-                await asyncio.sleep(3 * (attempt + 1))
-            else:
-                print("[now-playing] Could not connect to display", file=sys.stderr)
-                return 1
+            print(f"[now-playing] Connection attempt {connect_attempt} failed: {e}", file=sys.stderr)
+            if connect_attempt == 5:
+                print("[now-playing] BLE UNREACHABLE — display not found after 5 attempts.", file=sys.stderr)
+                print("[now-playing] Entering slow retry (60s between attempts) — will auto-recover when display is reachable.", file=sys.stderr)
+            # Capped backoff: 3s, 6s, 9s ... 60s, 60s, ... — never exit.
+            # A systemd restart can't fix an unreachable display (only a host
+            # bluetooth restart can, which needs sudo), so flapping between
+            # exit and restart just burns cycles. Stay up, retry, auto-recover.
+            await asyncio.sleep(min(3 * connect_attempt, 60))
 
     # Enable DIY/graffiti draw mode — without this, pixel writes are ignored
     await enable_graffiti_mode(cm)
@@ -523,6 +552,7 @@ async def main_async():
                         await cm.connect()
                         await enable_graffiti_mode(cm)
                         ble_watchdog['last_activity'] = time.monotonic()
+                        touch_stamp()
                         print("[now-playing] Watchdog: BLE reconnected ✅", file=sys.stderr)
                     except Exception as e:
                         print(f"[now-playing] Watchdog: reconnect failed: {e}", file=sys.stderr)
