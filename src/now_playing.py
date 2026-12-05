@@ -202,14 +202,39 @@ def get_now_playing():
     # Cover art: Cover Art Archive front image for the mapped release.
     # 404s (no art on CAA) are handled by fetch_album_art -> text-only render.
     image_url = None
-    release_mbid = ""
     add_info = md.get("additional_info") or {}
     mbid_mapping = md.get("mbid_mapping") or {}
     release_mbid = add_info.get("release_mbid") or mbid_mapping.get("release_mbid") or ""
     if release_mbid:
         image_url = f"{CAA_API}/release/{release_mbid}/front-250"
+    else:
+        # Spotify's direct integration sends no MBIDs on playing-now payloads;
+        # fall back to a free iTunes Search artwork lookup.
+        image_url = _itunes_art(md.get("artist_name") or "", track_name)
 
     return image_url, track_name, artist
+
+
+def _itunes_art(artist, track):
+    """iTunes Search API artwork fallback (free, no key). Returns URL or None."""
+    if not artist or not track:
+        return None
+    try:
+        r = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": f"{track} {artist}", "entity": "song", "limit": 1},
+            headers=HTTP_HEADERS,
+            timeout=10,
+        )
+        r.raise_for_status()
+        results = r.json().get("results") or []
+        if results:
+            art = results[0].get("artworkUrl100")
+            if art:
+                return art.replace("100x100", "600x600")
+    except (requests.RequestException, ValueError) as e:
+        print(f"[now-playing] iTunes art lookup failed: {e}", file=sys.stderr)
+    return None
 
 
 def fetch_album_art(url):
