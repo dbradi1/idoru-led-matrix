@@ -22,8 +22,7 @@ Resilience features:
     BLE push/connect so external watchdogs can detect "active but stuck"
 
 Env vars:
-  LASTFM_API_KEY   - Last.fm API key
-  LASTFM_USER       - Last.fm username
+  LISTENBRAINZ_USER - ListenBrainz username (https://listenbrainz.org, free)
   POLL_INTERVAL     - seconds between polls (default: 5)
   SHOW_CLOCK        - overlay tiny clock on album art (default: true)
   IDLE_HOLD_SECONDS - how long to show last art after music stops (default: 180)
@@ -89,8 +88,7 @@ if HOME_ENV.exists():
     load_dotenv(dotenv_path=HOME_ENV, override=False)
 
 # ================== CONFIG ==================
-LASTFM_API_KEY = os.environ.get("LASTFM_API_KEY", "")
-LASTFM_USER = os.environ.get("LASTFM_USER", "")
+LISTENBRAINZ_USER = os.environ.get("LISTENBRAINZ_USER", "")
 
 DEVICE_ADDR = "26:C8:1C:3B:99:F5"
 DISPLAY_WIDTH = 64
@@ -127,8 +125,9 @@ IDLE_CAROUSEL_INTERVAL = int(os.environ.get("IDLE_CAROUSEL_INTERVAL", "15"))
 # Filename patterns that look like album covers (saved by Idoru)
 COVER_PATTERNS = ("cover", "album")
 
-LASTFM_URL = "https://ws.audioscrobbler.com/2.0/"
-LASTFM_HEADERS = {"User-Agent": "idoru-now-playing/1.0"}
+LISTENBRAINZ_API = "https://api.listenbrainz.org/1"
+CAA_API = "https://coverartarchive.org"
+HTTP_HEADERS = {"User-Agent": "idoru-now-playing/2.0 (github.com/dbradi1/idoru-led-matrix)"}
 
 # Clock overlay config
 CLOCK_FG = (255, 255, 255)
@@ -167,47 +166,50 @@ GLYPHS = {
 
 
 def validate_config():
-    missing = []
-    if not LASTFM_API_KEY:
-        missing.append("LASTFM_API_KEY")
-    if not LASTFM_USER:
-        missing.append("LASTFM_USER")
-    if missing:
-        raise RuntimeError(f"Missing: {', '.join(missing)}. Set in ~/.env")
+    if not LISTENBRAINZ_USER:
+        raise RuntimeError("Missing: LISTENBRAINZ_USER. Set in ~/.env")
 
 
 def get_now_playing():
-    """Returns (image_url, track_name, artist) or None."""
-    params = {
-        "method": "user.getrecenttracks",
-        "user": LASTFM_USER,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-        "limit": 1,
-    }
+    """Returns (image_url, track_name, artist) or None.
+
+    ListenBrainz playing-now endpoint (free, no API key needed for reads).
+    Cover art via the Cover Art Archive when the release MBID is mapped.
+    """
+    if not LISTENBRAINZ_USER:
+        return None
+    url = f"{LISTENBRAINZ_API}/user/{LISTENBRAINZ_USER}/playing-now"
     try:
-        r = requests.get(LASTFM_URL, params=params, headers=LASTFM_HEADERS, timeout=10)
+        r = requests.get(url, headers=HTTP_HEADERS, timeout=10)
         r.raise_for_status()
-        tracks = r.json()["recenttracks"]["track"]
+        payload = r.json().get("payload", {}) or {}
     except (requests.RequestException, KeyError, ValueError) as e:
-        print(f"[now-playing] Last.fm API error: {e}", file=sys.stderr)
-        return None
-    if not tracks:
+        print(f"[now-playing] ListenBrainz API error: {e}", file=sys.stderr)
         return None
 
-    track = tracks[0]
-    if "@attr" not in track or track["@attr"].get("nowplaying") != "true":
+    if not payload.get("playing_now"):
         return None
 
-    # Get the largest available image
+    listens = payload.get("listens") or []
+    if not listens:
+        # playing_now flag set but the actual listen record dropped out
+        return None
+
+    md = (listens[0].get("track_metadata") or {})
+    track_name = md.get("track_name") or "Unknown"
+    artist = md.get("artist_name") or "Unknown"
+
+    # Cover art: Cover Art Archive front image for the mapped release.
+    # 404s (no art on CAA) are handled by fetch_album_art -> text-only render.
     image_url = None
-    for img in reversed(track.get("image", [])):
-        url = (img or {}).get("#text")
-        if url:
-            image_url = url
-            break
+    release_mbid = ""
+    add_info = md.get("additional_info") or {}
+    mbid_mapping = md.get("mbid_mapping") or {}
+    release_mbid = add_info.get("release_mbid") or mbid_mapping.get("release_mbid") or ""
+    if release_mbid:
+        image_url = f"{CAA_API}/release/{release_mbid}/front-250"
 
-    return image_url, track["name"], track["artist"]["#text"]
+    return image_url, track_name, artist
 
 
 def fetch_album_art(url):
@@ -215,7 +217,7 @@ def fetch_album_art(url):
     if not url:
         return None
     try:
-        r = requests.get(url, headers=LASTFM_HEADERS, timeout=10)
+        r = requests.get(url, headers=HTTP_HEADERS, timeout=10)
         r.raise_for_status()
         return Image.open(io.BytesIO(r.content)).convert("RGB")
     except (requests.HTTPError, requests.RequestException, ValueError, IOError) as e:
@@ -479,7 +481,10 @@ async def main_async():
             touch_stamp()
             break
         except Exception as e:
-            print(f"[now-playing] Connection attempt {connect_attempt} failed: {e}", file=sys.stderr)
+            err_str = str(e)
+            print(f"[now-playing] Connection attempt {connect_attempt} failed: {err_str}", file=sys.stderr)
+            if "Device with address" in err_str and "was not found" in err_str:
+                print(f"[now-playing] BLE UNREACHABLE — display {DEVICE_ADDR} not found. Host BLE stack may be wedged.", file=sys.stderr)
             if connect_attempt == 5:
                 print("[now-playing] BLE UNREACHABLE — display not found after 5 attempts.", file=sys.stderr)
                 print("[now-playing] Entering slow retry (60s between attempts) — will auto-recover when display is reachable.", file=sys.stderr)
@@ -506,7 +511,7 @@ async def main_async():
     if BLE_WATCHDOG_TIMEOUT > 0:
         print(f"[now-playing] BLE watchdog: will force reconnect after {BLE_WATCHDOG_TIMEOUT}s of no activity", file=sys.stderr)
 
-    print(f"[now-playing] Connected. Polling Last.fm for {LASTFM_USER}...", file=sys.stderr)
+    print(f"[now-playing] Connected. Polling ListenBrainz for {LISTENBRAINZ_USER}...", file=sys.stderr)
 
     last_track = None
     last_image_url = None
