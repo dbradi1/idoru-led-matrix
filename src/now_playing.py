@@ -89,11 +89,12 @@ if HOME_ENV.exists():
 
 # ================== CONFIG ==================
 LISTENBRAINZ_USER = os.environ.get("LISTENBRAINZ_USER", "")
+LISTENBRAINZ_TOKEN = os.environ.get("LISTENBRAINZ_TOKEN", "")
 
 DEVICE_ADDR = "26:C8:1C:3B:99:F5"
 DISPLAY_WIDTH = 64
 DISPLAY_HEIGHT = 64
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "5"))
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "30"))  # be polite to LB's anti-bot shield
 IDLE_HOLD_SECONDS = int(os.environ.get("IDLE_HOLD_SECONDS", "180"))
 SHOW_CLOCK = os.environ.get("SHOW_CLOCK", "true").lower() in ("1", "true", "yes", "on")
 
@@ -128,6 +129,10 @@ COVER_PATTERNS = ("cover", "album")
 LISTENBRAINZ_API = "https://api.listenbrainz.org/1"
 CAA_API = "https://coverartarchive.org"
 HTTP_HEADERS = {"User-Agent": "idoru-now-playing/2.0 (github.com/dbradi1/idoru-led-matrix)"}
+# Authenticated requests (LB user token) get past ListenBrainz's anti-bot
+# proof-of-work shield; unauthenticated reads from server IPs get challenged.
+if LISTENBRAINZ_TOKEN:
+    HTTP_HEADERS["Authorization"] = f"Token {LISTENBRAINZ_TOKEN}"
 
 # Clock overlay config
 CLOCK_FG = (255, 255, 255)
